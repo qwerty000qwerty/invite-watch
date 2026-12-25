@@ -1,0 +1,122 @@
+name: Invite Watch
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+permissions:
+  contents: write
+jobs:
+  watch:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    concurrency: invite-watch
+    steps:
+      - name: Check four invites
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ secrets.TARGETS }}
+          MAIL_USER: ${{ secrets.MAIL_USER }}
+          MAIL_PASS: ${{ secrets.MAIL_PASS }}
+        shell: python
+        run: |
+          import os, re, sys, json, base64, ssl, smtplib
+          from email.message import EmailMessage
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError
+          from datetime import datetime, timezone, timedelta
+
+          env = os.environ
+
+          def check(code):
+              try:
+                  req = Request('https://discord.com/api/v10/invites/' + code,
+                                headers={'User-Agent':'InviteWatch/1.0', 'Accept':'application/json'})
+                  with urlopen(req, timeout=8) as r:
+                      features = json.load(r)['guild']['features']
+                  if not isinstance(features,list) or not all(isinstance(f,str) for f in features):
+                      return 'unknown'
+                  return 'paused' if 'INVITES_DISABLED' in features else 'open'
+              except HTTPError as e:
+                  return 'HTTP ' + str(e.code)
+              except Exception:
+                  return 'unknown'
+
+          def github(payload=None):
+              url = 'https://api.github.com/repos/' + env['GITHUB_REPOSITORY'] + '/contents/.invite-watch-v1.json'
+              req = Request(url, headers={'Authorization':'Bearer ' + env['GH_TOKEN'],
+                            'Content-Type':'application/json'}, method='PUT' if payload else 'GET',
+                            data=json.dumps(payload).encode() if payload else None)
+              try:
+                  with urlopen(req, timeout=15) as r:
+                      return json.load(r)
+              except HTTPError as e:
+                  if e.code == 404 and payload is None:
+                      return {}
+                  raise
+
+          def send(subject, body):
+              user = env['MAIL_USER'].strip()
+              host = {'qq.com':'smtp.qq.com','163.com':'smtp.163.com',
+                      'gmail.com':'smtp.gmail.com'}[user.split('@')[-1].lower()]
+              msg = EmailMessage()
+              msg['From'] = msg['To'] = user
+              msg['Subject'] = subject
+              msg.set_content(body)
+              smtp = smtplib.SMTP_SSL(host,465,timeout=18,context=ssl.create_default_context())
+              try:
+                  smtp.login(user, env['MAIL_PASS'].strip())
+                  smtp.send_message(msg)
+              finally:
+                  smtp.close()
+
+          def main():
+              if not all(env.get(k,'').strip() for k in ('TARGETS','MAIL_USER','MAIL_PASS')):
+                  print('::warning::Waiting for repository secrets. No checks performed.')
+                  return
+              targets = [s.split() for s in env['TARGETS'].splitlines() if s.strip()]
+              if len(targets)!=4 or any(len(t)!=2 or not re.fullmatch(r'[\w-]+', t[1], re.ASCII) for t in targets):
+                  sys.exit('Check TARGETS format')
+              doc = github()
+              old = json.loads(base64.b64decode(doc['content'])) if doc else {}
+              state = old.copy()
+              rows, alerts = [], []
+              success = 0
+              for i, (name, code) in enumerate(targets, 1):
+                  key = str(i)
+                  result = check(code)
+                  label = {'open':'开放','paused':'暂停邀请'}.get(result,'未确认 ' + result)
+                  print(('' if result in ('open','paused') else '::warning::') + f'#{i} {label}')
+                  rows.append(f'{name} · {label}\nhttps://discord.gg/{code}')
+                  if result in ('open','paused'):
+                      success += 1
+                      state[key] = result
+                      if result == 'open' and old.get(key) != 'open':
+                          alerts.append((key,name))
+              failed = False
+              if alerts or env.get('GITHUB_EVENT_NAME') == 'workflow_dispatch':
+                  title = '邀请开放 · ' + '、'.join(n for _,n in alerts) if alerts else '邀请监控 · 手动检查'
+                  now = datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M 北京时间')
+                  try:
+                      send(title, now + '\n\n' + '\n\n'.join(rows) + '\n\n开放仅表示未见暂停邀请标记，仍可能需要审核。')
+                  except Exception as e:
+                      print('::error::Mail delivery failed',type(e).__name__)
+                      failed = True
+                      for key,_ in alerts:
+                          if key in old:
+                              state[key] = old[key]
+                          else:
+                              state.pop(key,None)
+              if state != old:
+                  data = {'message':'Update invitation status',
+                          'content':base64.b64encode(json.dumps(state).encode()).decode()}
+                  if doc:
+                      data['sha'] = doc['sha']
+                  github(data)
+              if failed or not success:
+                  sys.exit(1)
+
+          try:
+              main()
+          except Exception as e:
+              sys.exit('Check repository permissions and configuration: ' + type(e).__name__)
